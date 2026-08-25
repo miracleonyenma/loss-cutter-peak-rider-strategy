@@ -1,0 +1,257 @@
+{
+  "name": "Loss Cutter Peak Rider Engine",
+  "version": "1.0.0",
+  "description": "Asymmetric exits: any candle closing with the position in the red — even marginally — is cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed take-profit or until a peak-retrace trail fires after the position gives back a fraction of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic.",
+  "indicators": {
+    "ema9": {
+      "type": "number",
+      "description": "9-period EMA (fast trend line)."
+    },
+    "ema21": {
+      "type": "number",
+      "description": "21-period EMA (slow trend line)."
+    },
+    "rsi14": {
+      "type": "number",
+      "description": "RSI-14 (0–100)."
+    },
+    "confirmCandles": {
+      "type": "number",
+      "description": "Consecutive same-direction closed candles behind this entry."
+    },
+    "bodyFraction": {
+      "type": "number",
+      "description": "Body/range fraction of the last closed candle (0–1). Higher = more conviction."
+    },
+    "followThrough": {
+      "type": "number",
+      "description": "1 when the close broke the previous candle's extreme in the entry direction."
+    },
+    "avgRangePct": {
+      "type": "number",
+      "description": "Average candle range over the lookback window as % of price. Volatility yardstick."
+    },
+    "positionPnlPct": {
+      "type": "number",
+      "description": "Management signals only: current position PnL as % of entry (index terms, before costs)."
+    },
+    "peakPnlPct": {
+      "type": "number",
+      "description": "Management signals only: best candle-close PnL % seen for this position."
+    },
+    "candlesHeld": {
+      "type": "number",
+      "description": "Management signals only: closed candles since the position was first seen."
+    },
+    "manageReason": {
+      "type": "number",
+      "description": "Management exit reason: 1 = loss cut (red candle close), 2 = peak retrace (profit keep), 3 = take-profit hit."
+    },
+    "suggestedEntryPrice": {
+      "type": "number",
+      "description": "Recommended limit price. Entries: passive bestBid/bestAsk per FILL_MODE. Exits: bestBid (long) / bestAsk (short)."
+    },
+    "suggestedStopPrice": {
+      "type": "number",
+      "description": "Disaster stop for the entry: entry ∓ STOP_RANGE_MULT × average range. The engine's per-candle audit exits far earlier in most cases."
+    },
+    "bestBid": {
+      "type": "number",
+      "description": "Best bid at signal time."
+    },
+    "bestAsk": {
+      "type": "number",
+      "description": "Best ask at signal time."
+    },
+    "spreadPct": {
+      "type": "number",
+      "description": "Bid-ask spread as % of mid-price."
+    },
+    "openPositionCount": {
+      "type": "number",
+      "description": "Open positions at signal time."
+    },
+    "entryMode": {
+      "type": "number",
+      "description": "1 = fade (against the trigger candle, mean-reversion), 0 = follow (with the trigger candle, momentum), 2 = trend-rider (WITH a strong drift, entered on a counter-drift pullback burst — fires only when |driftPct| ≥ TREND_GATE_PCT)."
+    },
+    "driftPct": {
+      "type": "number",
+      "description": "Net price drift over DRIFT_LOOKBACK candles as % — the regime yardstick behind the severe-drift entry guard."
+    }
+  },
+  "params": {
+    "CUT_TOLERANCE_PCT": {
+      "label": "Loss Cut Tolerance %",
+      "description": "A candle close with PnL below −this % of entry cuts the position instantly. Default 0 — ANY red close is cut, even a marginal one. Small positive values (e.g. 0.05) tolerate spread noise.",
+      "type": "number",
+      "required": false,
+      "default": 0
+    },
+    "MIN_HOLD_CANDLES": {
+      "label": "Min Hold Candles",
+      "description": "Closed candles before the loss cutter activates. Default 0 — active from the very first candle close. Raise to 1 to give entries one candle of room.",
+      "type": "number",
+      "required": false,
+      "default": 0
+    },
+    "TAKE_PROFIT_PCT": {
+      "label": "Take Profit % (index)",
+      "description": "Candle close with PnL at or above this % of entry exits with full profit. Default 0.5 (≈150% of stake at ×300 multiplier). 0 disables — winners then exit only on the peak trail.",
+      "type": "number",
+      "required": false,
+      "default": 0.5
+    },
+    "PEAK_ARM_PCT": {
+      "label": "Peak Trail Arm %",
+      "description": "Close-PnL % of entry at which the peak-retrace trail arms. Below this, only the loss cutter manages the position. Default 0.1.",
+      "type": "number",
+      "required": false,
+      "default": 0.1
+    },
+    "PEAK_GIVEBACK_FRACTION": {
+      "label": "Peak Giveback Fraction",
+      "description": "Once armed, exit when close-PnL falls to peak × (1 − this). 0.3 = keep at least 70% of the peak. Lower = tighter, exits closer to the peak.",
+      "type": "number",
+      "required": false,
+      "default": 0.3
+    },
+    "CONFIRM_CANDLES": {
+      "label": "Confirmation Candles",
+      "description": "Consecutive same-direction closed candles required before entering. Default 1 — the body-conviction and follow-through gates already filter noise; higher values enter later and chase on mean-reverting markets.",
+      "type": "number",
+      "required": false,
+      "default": 1
+    },
+    "ENTRY_MODE": {
+      "label": "Entry Mode",
+      "description": "'fade' (default) = enter AGAINST the breakout candle — mean-reversion, measured profitable on synthetic indices where strong candles revert. 'follow' = enter WITH the breakout candle — momentum, for genuinely trending markets. Guardian management is identical in both modes.",
+      "type": "select",
+      "options": [
+        "fade",
+        "follow"
+      ],
+      "required": false,
+      "default": "fade"
+    },
+    "DRIFT_LOOKBACK": {
+      "label": "Drift Lookback (candles)",
+      "description": "Window for the severe-drift guard's net price change. Default 48 (4h on 5m candles).",
+      "type": "number",
+      "required": false,
+      "default": 48
+    },
+    "DRIFT_GUARD_PCT": {
+      "label": "Severe Drift Guard %",
+      "description": "Skip FADE entries whose direction opposes a net drift larger than this % over the lookback. 0 disables.",
+      "type": "number",
+      "required": false,
+      "default": 1.2
+    },
+    "TREND_GATE_PCT": {
+      "label": "Trend-Rider Gate %",
+      "description": "When |drift| over the lookback exceeds this %, fade mode switches to trend-riding: enter WITH the drift on counter-drift pullback bursts. Measured: +$91 on a −5% session the pure fade lost −$89 on, while keeping the ranging-window profit. 0 disables the trend path.",
+      "type": "number",
+      "required": false,
+      "default": 1.5
+    },
+    "BODY_FRACTION": {
+      "label": "Min Body Fraction",
+      "description": "Last closed candle's body must be at least this fraction of its high-low range (0–1). Filters indecision candles. Default 0.6.",
+      "type": "number",
+      "required": false,
+      "default": 0.6
+    },
+    "STOP_RANGE_MULT": {
+      "label": "Disaster Stop (× avg range)",
+      "description": "Suggested hard stop distance as a multiple of the average candle range. This is a backstop only — the per-candle audit normally exits first. Default 2.",
+      "type": "number",
+      "required": false,
+      "default": 2
+    },
+    "MAX_POSITIONS": {
+      "label": "Max Concurrent Positions",
+      "description": "New entries are suppressed at this many open positions. Default 1 — this engine babysits few positions well rather than many badly.",
+      "type": "number",
+      "required": false,
+      "default": 1
+    },
+    "ALLOW_SHORTS": {
+      "label": "Allow Shorts",
+      "description": "Enable short entries (open_short) on perpetual and contract products (e.g. Deriv MULTDOWN). Ignored on spot.",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    "FILL_MODE": {
+      "label": "Fill Mode",
+      "description": "'passive' = enter at the near touch (bestBid for longs); 'aggressive' = cross the spread for an immediate fill.",
+      "type": "select",
+      "options": [
+        "passive",
+        "aggressive"
+      ],
+      "required": false,
+      "default": "passive"
+    },
+    "MAX_SPREAD_PCT": {
+      "label": "Max Spread % (auto-aggressive)",
+      "description": "Above this spread % of mid, entries price aggressively so orders fill rather than sit stale.",
+      "type": "number",
+      "required": false,
+      "default": 0.5
+    },
+    "RSI_LONG_MAX": {
+      "label": "RSI ceiling for longs",
+      "description": "Skip long entries when RSI-14 is above this (already stretched). Default 75.",
+      "type": "number",
+      "required": false,
+      "default": 75
+    },
+    "RSI_SHORT_MIN": {
+      "label": "RSI floor for shorts",
+      "description": "Skip short entries when RSI-14 is below this. Default 25.",
+      "type": "number",
+      "required": false,
+      "default": 25
+    }
+  },
+  "compatibility": {
+    "schemaVersion": 2,
+    "exchanges": [
+      "*"
+    ],
+    "products": [
+      "spot",
+      "perpetual",
+      "contract"
+    ],
+    "markets": [
+      "*"
+    ],
+    "intervals": [
+      "1m",
+      "3m",
+      "5m",
+      "10m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "4h",
+      "6h",
+      "12h",
+      "1d"
+    ],
+    "requiredCapabilities": [],
+    "emittedActions": [
+      "buy",
+      "sell",
+      "open_long",
+      "close_long",
+      "open_short",
+      "close_short"
+    ],
+    "requireExplicitIntents": true
+  }
+}
