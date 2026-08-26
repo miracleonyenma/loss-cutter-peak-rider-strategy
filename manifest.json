@@ -1,7 +1,7 @@
 {
   "name": "Loss Cutter Peak Rider Engine",
-  "version": "1.0.0",
-  "description": "Asymmetric exits: any candle closing with the position in the red — even marginally — is cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed take-profit or until a peak-retrace trail fires after the position gives back a fraction of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic.",
+  "version": "1.1.0",
+  "description": "Asymmetric exits: any candle closing with the position in the red — even marginally — is cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed take-profit or until a peak-retrace trail fires after the position gives back a fraction of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic. After losses, an escalating mechanical cooldown pauses entries — rapid re-probing into whipsaw chop was this engine's measured failure mode on synchronized-bust days.",
   "indicators": {
     "ema9": {
       "type": "number",
@@ -78,6 +78,10 @@
     "driftPct": {
       "type": "number",
       "description": "Net price drift over DRIFT_LOOKBACK candles as % — the regime yardstick behind the severe-drift entry guard."
+    },
+    "lossCooldownRemaining": {
+      "type": "number",
+      "description": "Closed candles left in the mechanical post-loss cooldown; entries are suppressed while > 0."
     }
   },
   "params": {
@@ -214,6 +218,20 @@
       "type": "number",
       "required": false,
       "default": 25
+    },
+    "LOSS_COOLDOWN_CANDLES": {
+      "label": "Loss Cooldown (candles)",
+      "description": "Closed candles to pause entries after a losing exit, doubling per consecutive loss (3 → 6 → 12…) up to the cap. Deterministic engine-level version of the agents' churn veto. Positions that vanish outside the engine (contract stop-outs) count as losses. 0 disables.",
+      "type": "number",
+      "required": false,
+      "default": 3
+    },
+    "LOSS_COOLDOWN_MAX": {
+      "label": "Loss Cooldown Cap (candles)",
+      "description": "Upper bound for the escalating post-loss cooldown. Default 12 (1h on 5m candles).",
+      "type": "number",
+      "required": false,
+      "default": 12
     }
   },
   "compatibility": {

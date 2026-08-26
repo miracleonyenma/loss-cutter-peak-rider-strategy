@@ -43,12 +43,14 @@ import type {
 
 export const manifest: EngineManifest = {
   name:    "Loss Cutter Peak Rider Engine",
-  version: "1.0.0",
+  version: "1.1.0",
   description:
     "Asymmetric exits: any candle closing with the position in the red — even marginally — is " +
     "cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed " +
     "take-profit or until a peak-retrace trail fires after the position gives back a fraction " +
-    "of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic.",
+    "of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic. " +
+    "After losses, an escalating mechanical cooldown pauses entries — rapid re-probing into " +
+    "whipsaw chop was this engine's measured failure mode on synchronized-bust days.",
 
   indicators: {
     ema9:                { type: "number", description: "9-period EMA (fast trend line)." },
@@ -70,6 +72,7 @@ export const manifest: EngineManifest = {
     openPositionCount:   { type: "number", description: "Open positions at signal time." },
     entryMode:           { type: "number", description: "1 = fade (against the trigger candle, mean-reversion), 0 = follow (with the trigger candle, momentum), 2 = trend-rider (WITH a strong drift, entered on a counter-drift pullback burst — fires only when |driftPct| ≥ TREND_GATE_PCT)." },
     driftPct:            { type: "number", description: "Net price drift over DRIFT_LOOKBACK candles as % — the regime yardstick behind the severe-drift entry guard." },
+    lossCooldownRemaining: { type: "number", description: "Closed candles left in the mechanical post-loss cooldown; entries are suppressed while > 0." },
   },
 
   params: {
@@ -201,6 +204,20 @@ export const manifest: EngineManifest = {
       required:    false,
       default:     25,
     },
+    LOSS_COOLDOWN_CANDLES: {
+      label:       "Loss Cooldown (candles)",
+      description: "Closed candles to pause entries after a losing exit, doubling per consecutive loss (3 → 6 → 12…) up to the cap. Deterministic engine-level version of the agents' churn veto. Positions that vanish outside the engine (contract stop-outs) count as losses. 0 disables.",
+      type:        "number",
+      required:    false,
+      default:     3,
+    },
+    LOSS_COOLDOWN_MAX: {
+      label:       "Loss Cooldown Cap (candles)",
+      description: "Upper bound for the escalating post-loss cooldown. Default 12 (1h on 5m candles).",
+      type:        "number",
+      required:    false,
+      default:     12,
+    },
   },
 
   compatibility: {
@@ -236,6 +253,18 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
   let orderbook:      Orderbook | null = null;
   let lastCandleTime  = 0;
   const guard         = new Map<string, RideState>();
+  let lossStreak      = 0; // consecutive losing exits (cuts + external stop-outs)
+  let cooldownRemaining = 0; // closed candles left with entries suppressed
+
+  function registerOutcome(isLoss: boolean): void {
+    if (!isLoss) { lossStreak = 0; return; }
+    lossStreak += 1;
+    const base = Math.max(0, Math.round(pNum("LOSS_COOLDOWN_CANDLES", 3)));
+    if (base === 0) return;
+    const cap = Math.max(base, Math.round(pNum("LOSS_COOLDOWN_MAX", 12)));
+    cooldownRemaining = Math.max(cooldownRemaining, Math.min(cap, base * 2 ** (lossStreak - 1)));
+    log.info({ event: "loss_cooldown", lossStreak, cooldownRemaining }, `Loss cooldown armed: ${cooldownRemaining} candle(s) after ${lossStreak} consecutive loss(es).`);
+  }
 
   function p(key: string, fallback: string): string {
     return ctx.params[key] ?? process.env[key] ?? fallback;
@@ -304,7 +333,13 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
 
     const positions = ctx.getOpenPositions();
     const liveIds   = new Set(positions.map((position) => position.id));
-    for (const id of guard.keys()) if (!liveIds.has(id)) guard.delete(id);
+    for (const id of guard.keys()) {
+      if (!liveIds.has(id)) {
+        // Vanished without an engine exit: a contract stop-out or external close.
+        guard.delete(id);
+        registerOutcome(true);
+      }
+    }
 
     const exits: Signal[] = [];
 
@@ -347,6 +382,9 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
 
       if (manageReason === 0) continue;
 
+      // Cuts (reason 1) are losses; TP and peak-trail exits keep profit — wins.
+      registerOutcome(manageReason === 1);
+
       const action: SignalAction = isSpot
         ? "sell"
         : (direction === "short" ? "close_short" : "close_long");
@@ -373,6 +411,7 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
           openPositionCount: positions.length,
           entryMode: null,
           driftPct: null,
+          lossCooldownRemaining: cooldownRemaining,
         },
         marketSnapshot: baseSnapshot(current.close),
         summary,
@@ -388,6 +427,7 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
   // ── Entry detection — follow-through momentum ────────────────────────────────
 
   function detectEntry(closed: Candle[], ind: Record<string, number | null>, avgRangePct: number, openCount: number): Signal | null {
+    if (cooldownRemaining > 0) return null;
     const maxPositions = Math.max(1, pNum("MAX_POSITIONS", 1));
     if (openCount >= maxPositions) return null;
 
@@ -517,6 +557,7 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
         openPositionCount: openCount,
         entryMode: trendRider ? 2 : (fadeMode ? 1 : 0),
         driftPct,
+        lossCooldownRemaining: 0,
       },
       marketSnapshot: baseSnapshot(current.close),
       summary: trendRider
@@ -545,6 +586,7 @@ export default function createEngine(ctx: EngineContext): IQuantEngine {
       const current = closed[closed.length - 1]!;
       if (current.time <= lastCandleTime) return;
       lastCandleTime = current.time;
+      if (cooldownRemaining > 0) cooldownRemaining -= 1;
 
       const indCfg = ctx.config.indicators as unknown as IndicatorConfig;
       const ind    = ctx.computeIndicators(closed, orderbook, indCfg);

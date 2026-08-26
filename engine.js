@@ -3,8 +3,8 @@ import { EventEmitter } from "events";
 import { randomUUID } from "crypto";
 var manifest = {
   name: "Loss Cutter Peak Rider Engine",
-  version: "1.0.0",
-  description: "Asymmetric exits: any candle closing with the position in the red \u2014 even marginally \u2014 is cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed take-profit or until a peak-retrace trail fires after the position gives back a fraction of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic.",
+  version: "1.1.0",
+  description: "Asymmetric exits: any candle closing with the position in the red \u2014 even marginally \u2014 is cut instantly, no grace window. Winners are never time-scratched: they ride until a fixed take-profit or until a peak-retrace trail fires after the position gives back a fraction of its best candle-close PnL. Entries reuse the measured fade/trend-rider burst logic. After losses, an escalating mechanical cooldown pauses entries \u2014 rapid re-probing into whipsaw chop was this engine's measured failure mode on synchronized-bust days.",
   indicators: {
     ema9: { type: "number", description: "9-period EMA (fast trend line)." },
     ema21: { type: "number", description: "21-period EMA (slow trend line)." },
@@ -24,7 +24,8 @@ var manifest = {
     spreadPct: { type: "number", description: "Bid-ask spread as % of mid-price." },
     openPositionCount: { type: "number", description: "Open positions at signal time." },
     entryMode: { type: "number", description: "1 = fade (against the trigger candle, mean-reversion), 0 = follow (with the trigger candle, momentum), 2 = trend-rider (WITH a strong drift, entered on a counter-drift pullback burst \u2014 fires only when |driftPct| \u2265 TREND_GATE_PCT)." },
-    driftPct: { type: "number", description: "Net price drift over DRIFT_LOOKBACK candles as % \u2014 the regime yardstick behind the severe-drift entry guard." }
+    driftPct: { type: "number", description: "Net price drift over DRIFT_LOOKBACK candles as % \u2014 the regime yardstick behind the severe-drift entry guard." },
+    lossCooldownRemaining: { type: "number", description: "Closed candles left in the mechanical post-loss cooldown; entries are suppressed while > 0." }
   },
   params: {
     CUT_TOLERANCE_PCT: {
@@ -154,6 +155,20 @@ var manifest = {
       type: "number",
       required: false,
       default: 25
+    },
+    LOSS_COOLDOWN_CANDLES: {
+      label: "Loss Cooldown (candles)",
+      description: "Closed candles to pause entries after a losing exit, doubling per consecutive loss (3 \u2192 6 \u2192 12\u2026) up to the cap. Deterministic engine-level version of the agents' churn veto. Positions that vanish outside the engine (contract stop-outs) count as losses. 0 disables.",
+      type: "number",
+      required: false,
+      default: 3
+    },
+    LOSS_COOLDOWN_MAX: {
+      label: "Loss Cooldown Cap (candles)",
+      description: "Upper bound for the escalating post-loss cooldown. Default 12 (1h on 5m candles).",
+      type: "number",
+      required: false,
+      default: 12
     }
   },
   compatibility: {
@@ -176,6 +191,20 @@ function createEngine(ctx) {
   let orderbook = null;
   let lastCandleTime = 0;
   const guard = /* @__PURE__ */ new Map();
+  let lossStreak = 0;
+  let cooldownRemaining = 0;
+  function registerOutcome(isLoss) {
+    if (!isLoss) {
+      lossStreak = 0;
+      return;
+    }
+    lossStreak += 1;
+    const base = Math.max(0, Math.round(pNum("LOSS_COOLDOWN_CANDLES", 3)));
+    if (base === 0) return;
+    const cap = Math.max(base, Math.round(pNum("LOSS_COOLDOWN_MAX", 12)));
+    cooldownRemaining = Math.max(cooldownRemaining, Math.min(cap, base * 2 ** (lossStreak - 1)));
+    log.info({ event: "loss_cooldown", lossStreak, cooldownRemaining }, `Loss cooldown armed: ${cooldownRemaining} candle(s) after ${lossStreak} consecutive loss(es).`);
+  }
   function p(key, fallback) {
     return ctx.params[key] ?? process.env[key] ?? fallback;
   }
@@ -234,7 +263,12 @@ function createEngine(ctx) {
     const isSpot = ctx.exchange.productType === "spot";
     const positions = ctx.getOpenPositions();
     const liveIds = new Set(positions.map((position) => position.id));
-    for (const id of guard.keys()) if (!liveIds.has(id)) guard.delete(id);
+    for (const id of guard.keys()) {
+      if (!liveIds.has(id)) {
+        guard.delete(id);
+        registerOutcome(true);
+      }
+    }
     const exits = [];
     for (const position of positions) {
       const direction = position.positionSide === "short" ? "short" : "long";
@@ -265,6 +299,7 @@ function createEngine(ctx) {
         summary = `Peak retrace: ${direction} closed at ${pnlPct.toFixed(3)}% after peaking at ${state.peakPnlPct.toFixed(3)}% (gave back \u2265${(giveback * 100).toFixed(0)}% of peak). Keeping the rest.`;
       }
       if (manageReason === 0) continue;
+      registerOutcome(manageReason === 1);
       const action = isSpot ? "sell" : direction === "short" ? "close_short" : "close_long";
       exits.push({
         id: randomUUID(),
@@ -292,7 +327,8 @@ function createEngine(ctx) {
           spreadPct: null,
           openPositionCount: positions.length,
           entryMode: null,
-          driftPct: null
+          driftPct: null,
+          lossCooldownRemaining: cooldownRemaining
         },
         marketSnapshot: baseSnapshot(current.close),
         summary,
@@ -304,6 +340,7 @@ function createEngine(ctx) {
     return exits;
   }
   function detectEntry(closed, ind, avgRangePct, openCount) {
+    if (cooldownRemaining > 0) return null;
     const maxPositions = Math.max(1, pNum("MAX_POSITIONS", 1));
     if (openCount >= maxPositions) return null;
     const confirmNeed = Math.max(1, Math.round(pNum("CONFIRM_CANDLES", 1)));
@@ -398,7 +435,8 @@ function createEngine(ctx) {
         spreadPct,
         openPositionCount: openCount,
         entryMode: trendRider ? 2 : fadeMode ? 1 : 0,
-        driftPct
+        driftPct,
+        lossCooldownRemaining: 0
       },
       marketSnapshot: baseSnapshot(current.close),
       summary: trendRider ? `Trend-rider ${direction}: drift ${driftPct.toFixed(2)}% over the lookback with a counter-drift ${trigger === "long" ? "up" : "down"}-burst pullback (${(bodyFraction * 100).toFixed(0)}% body) \u2014 riding the drift, not fading it. Red closes are cut instantly; winners ride to TP or the peak trail. Disaster stop ${suggestedStop.toFixed(4)}.` : fadeMode ? `Fade ${direction}: ${streak} consecutive ${trigger === "long" ? "up" : "down"} closes with ${(bodyFraction * 100).toFixed(0)}% body broke the previous ${trigger === "long" ? "high" : "low"} \u2014 entering AGAINST the burst (mean-reversion). Red closes are cut instantly; winners ride to TP or the peak trail. Disaster stop ${suggestedStop.toFixed(4)}.` : `Follow-through ${direction}: ${streak} consecutive ${trigger === "long" ? "up" : "down"} closes, body ${(bodyFraction * 100).toFixed(0)}% of range, close beyond previous ${trigger === "long" ? "high" : "low"}. Red closes are cut instantly; winners ride to TP or the peak trail. Disaster stop ${suggestedStop.toFixed(4)}.`
@@ -413,6 +451,7 @@ function createEngine(ctx) {
       const current = closed[closed.length - 1];
       if (current.time <= lastCandleTime) return;
       lastCandleTime = current.time;
+      if (cooldownRemaining > 0) cooldownRemaining -= 1;
       const indCfg = ctx.config.indicators;
       const ind = ctx.computeIndicators(closed, orderbook, indCfg);
       const rangeWindow = closed.slice(-20);
